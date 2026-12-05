@@ -9,7 +9,7 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "${HERE}/.." && pwd)"
-SCRIPT="${ROOT}/src/octojpack"
+SCRIPT="${OCTOJPACK_TEST_SCRIPT:-${ROOT}/src/octojpack}"
 PORT="${MOCK_GITEA_PORT:-8765}"
 API="http://127.0.0.1:${PORT}/api/v1"
 WORK="$(mktemp -d)"

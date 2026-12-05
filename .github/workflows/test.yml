@@ -2,6 +2,7 @@ name: Test
 
 on:
   push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
     branches:
       - master
   pull_request:
@@ -136,3 +137,140 @@ jobs:
           sha256sum -c "${PACKAGE_ZIP_NAME%.zip}.sha256"
           [ "$(sha256sum "${PACKAGE_ZIP_NAME}" | awk '{print $1}')" = "${PACKAGE_SHA256}" ]
           jq . "${PACKAGE_ZIP_NAME%.zip}.json"
+
+  vdm-package:
+    name: Test the installed DEB on Ubuntu ${{ matrix.ubuntu }}
+    needs: [lint, script, action, consume]
+    runs-on: ubuntu-${{ matrix.ubuntu }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        ubuntu: ['24.04', '26.04']
+    outputs:
+      stable: ${{ steps.build.outputs.stable }}
+    env:
+      UBUNTU_VERSION: ${{ matrix.ubuntu }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Build, install and upgrade
+        id: build
+        shell: bash
+        run: |
+          version=0~vdm-next
+          if [[ $GITHUB_REF_TYPE == tag && $GITHUB_REF_NAME =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/master
+            version=${GITHUB_REF_NAME#v}
+            echo "stable=true" >> "$GITHUB_OUTPUT"
+          fi
+          bash scripts/build-vdm-deb.sh 0~vdm-test "$UBUNTU_VERSION" baseline
+          bash scripts/build-vdm-deb.sh "$version" "$UBUNTU_VERSION" release
+          sudo apt-get update
+          sudo apt-get install -y "$PWD"/baseline/*.deb
+          test "$(dpkg-query -W -f='${Version}' octojpack)" = 0~vdm-test
+          sudo apt-get install -y "$PWD"/release/*.deb
+          test "$(dpkg-query -W -f='${Version}' octojpack)" = "$version"
+      - name: Exercise the installed application
+        shell: bash
+        run: |
+          bin=/usr/bin
+          OCTOJPACK_TEST_SCRIPT="$bin/octojpack" bash tests/run-local.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: github.ref_type == 'tag'
+        with:
+          name: octojpack-ubuntu-${{ matrix.ubuntu }}-amd64
+          path: release/*
+          if-no-files-found: error
+
+  vdm-publish:
+    name: Publish to OctoLeo APT
+    needs: vdm-package
+    if: >-
+      github.server_url == 'https://github.com' &&
+      github.repository == 'octoleo/octojpack' &&
+      github.event_name == 'push' && github.ref_type == 'tag' &&
+      needs.vdm-package.outputs.stable == 'true' &&
+      vars.VDM_PACKAGES_URL != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: vdm-packages
+    concurrency:
+      group: vdm-packages-${{ github.ref }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      attestations: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: octojpack-ubuntu-*-amd64
+          merge-multiple: true
+          path: release
+      - name: Upload and verify anonymous downloads
+        env:
+          VDM_PACKAGES_URL: ${{ vars.VDM_PACKAGES_URL }}
+          VDM_PACKAGES_USER: ${{ vars.VDM_PACKAGES_USE || vars.VDM_PACKAGES_USER }}
+          VDM_PACKAGES_TOKEN: ${{ secrets.VDM_PACKAGES_TOKE || secrets.VDM_PACKAGES_TOKEN }}
+        run: bash scripts/publish-vdm-debs.sh octojpack "$GITHUB_REF_NAME" release verified
+      - name: Attest the published bytes
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: 'verified/*.deb'
+          create-storage-record: false
+      - name: Verify registry provenance for this tag and commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for deb in verified/*.deb; do
+            gh attestation verify "$deb" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "${GITHUB_WORKFLOW_REF%@*}" \
+              --source-ref "$GITHUB_REF" --source-digest "$GITHUB_SHA" --deny-self-hosted-runners
+          done
+
+  vdm-install:
+    name: Verify signed APT upgrade on Ubuntu ${{ matrix.ubuntu }}
+    needs: vdm-publish
+    runs-on: ubuntu-${{ matrix.ubuntu }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - ubuntu: '24.04'
+            suite: noble
+          - ubuntu: '26.04'
+            suite: resolute
+    env:
+      VDM_PACKAGES_URL: ${{ vars.VDM_PACKAGES_URL }}
+      UBUNTU_VERSION: ${{ matrix.ubuntu }}
+      SUITE: ${{ matrix.suite }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: octojpack-ubuntu-${{ matrix.ubuntu }}-amd64
+          path: release
+      - name: Verify the signed feed and upgrade the installed package
+        shell: bash
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          bash scripts/build-vdm-deb.sh 0~vdm-test "$UBUNTU_VERSION" baseline
+          sudo env VDM_PACKAGES_URL="$VDM_PACKAGES_URL" bash scripts/configure-vdm-apt.sh
+          sudo apt-get update
+          sudo apt-get install -y "$PWD"/baseline/*.deb
+          test "$(dpkg-query -W -f='${Version}' octojpack)" = 0~vdm-test
+          apt-cache policy octojpack | grep -F "${VDM_PACKAGES_URL%/}/api/packages/octoleo/debian $SUITE/main amd64 Packages"
+          sudo apt-get install -y --only-upgrade "octojpack=$version"
+          test "$(dpkg-query -W -f='${Version}' octojpack)" = "$version"
+          mkdir downloaded
+          (cd downloaded && apt-get download "octojpack=$version")
+          cmp release/*.deb downloaded/*.deb

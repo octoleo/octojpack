@@ -1666,6 +1666,10 @@ function _unzip() {
 
 # uninstalls the octojpack program.
 function runUninstall() {
+  if [[ $0 -ef /usr/bin/octojpack ]] && dpkg-query -S /usr/bin/octojpack >/dev/null 2>&1; then
+    printf '%s\n' 'This installation is managed by APT. Use apt to upgrade or remove octojpack.' >&2
+    return 1
+  fi
   # now remove the script
   if [ -f "/usr/local/bin/${PROGRAM_CODE}" ]; then
     sudo rm -f "/usr/local/bin/${PROGRAM_CODE}"
@@ -1705,6 +1709,10 @@ function getProjectEnvironment() {
 
 # updates the octojpack program to the latest version.
 function runUpdate() {
+  if [[ $0 -ef /usr/bin/octojpack ]] && dpkg-query -S /usr/bin/octojpack >/dev/null 2>&1; then
+    printf '%s\n' 'This installation is managed by APT. Use apt to upgrade or remove octojpack.' >&2
+    return 1
+  fi
   # remove the current version
   if [ -f "/usr/local/bin/${PROGRAM_CODE}" ]; then
     # just backup in case of failure
